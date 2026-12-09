@@ -1084,7 +1084,7 @@ try {
   for (let i = 0; i < n; i++) {
     const w = new Worker(workerUrl);
     w.busy = 0;
-    w.postMessage({ type: 'init', seed: WORLD_SEED });
+    workers.push(w);
     w.onmessage = (e) => {
       if (!useWorkers) return;
       w.busy = Math.max(0, w.busy - 1);
@@ -1095,7 +1095,7 @@ try {
       disableWorkers('Worker error: ' + (e.message || 'unknown error'));
     };
     w.onmessageerror = () => disableWorkers('Worker message could not be deserialized');
-    workers.push(w);
+    w.postMessage({ type: 'init', seed: WORLD_SEED });
   }
 } catch (e) {
   disableWorkers(e);
