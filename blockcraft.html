@@ -1049,20 +1049,58 @@ onmessage = (e) => {
   }
 };`;
 const workers = [];
+let workerUrl = null;
 let useWorkers = true;
-try {
-  const url = URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' }));
-  const n = Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - 1));
-  for (let i = 0; i < n; i++) {
-    const w = new Worker(url); w.busy = 0; w.postMessage({ type: 'init', seed: WORLD_SEED });
-    w.onmessage = (e) => { w.busy--; onWorkerResult(e.data); };
-    w.onerror = (e) => reportError('Worker error: ' + e.message);
-    workers.push(w);
-  }
-} catch (e) { useWorkers = false; console.warn('Workers unavailable, generating on main thread', e); }
 const MAX_JOBS_PER_WORKER = 2;
 let jobId = 0;
 const resultQueue = [];
+
+// A failed worker leaves its assigned chunks permanently pending/in-flight unless
+// those jobs are made eligible for the main-thread fallback. Disable the pool as
+// a unit: transferred mesh buffers cannot be reused, so rebuild those jobs from
+// the authoritative chunk data on the next updateChunks() pass.
+function disableWorkers(reason) {
+  if (!useWorkers) return;
+  useWorkers = false;
+  console.warn('Chunk workers unavailable; falling back to main thread', reason);
+  for (const w of workers) w.terminate();
+  workers.length = 0;
+  if (workerUrl) {
+    URL.revokeObjectURL(workerUrl);
+    workerUrl = null;
+  }
+  for (const ch of chunks.values()) {
+    if (ch.state === 'pending') ch.genRequested = false;
+    if (ch.state === 'ready' && ch.inFlight) {
+      ch.inFlight = false;
+      ch.dirty = true;
+    }
+  }
+}
+
+try {
+  workerUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' }));
+  const n = Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - 1));
+  for (let i = 0; i < n; i++) {
+    const w = new Worker(workerUrl);
+    w.busy = 0;
+    w.postMessage({ type: 'init', seed: WORLD_SEED });
+    w.onmessage = (e) => {
+      if (!useWorkers) return;
+      w.busy = Math.max(0, w.busy - 1);
+      onWorkerResult(e.data);
+    };
+    w.onerror = (e) => {
+      e.preventDefault();
+      disableWorkers('Worker error: ' + (e.message || 'unknown error'));
+    };
+    w.onmessageerror = () => disableWorkers('Worker message could not be deserialized');
+    workers.push(w);
+  }
+} catch (e) {
+  disableWorkers(e);
+  console.warn('Workers unavailable, generating on main thread', e);
+}
 function idleWorker() { let best = null; for (const w of workers) if (w.busy < MAX_JOBS_PER_WORKER && (!best || w.busy < best.busy)) best = w; return best; }
 function postJob(msg, transfer) {
   if (!useWorkers) {
@@ -1071,7 +1109,14 @@ function postJob(msg, transfer) {
     return true;
   }
   const w = idleWorker(); if (!w) return false;
-  w.busy++; msg.id = ++jobId; w.postMessage(msg, transfer || []); return true;
+  w.busy++; msg.id = ++jobId;
+  try {
+    w.postMessage(msg, transfer || []);
+    return true;
+  } catch (e) {
+    disableWorkers(e);
+    return false;
+  }
 }
 function onWorkerResult(m) { resultQueue.push(m); }
 
