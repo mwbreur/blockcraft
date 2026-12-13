@@ -1,0 +1,11 @@
+{
+  "name": "blockcraft",
+  "version": "1.0.0",
+  "description": "Single-file Minecraft-like voxel game with Three.js",
+  "scripts": {
+    "test": "node tests/worker-recovery.test.js"
+  },
+  "keywords": ["voxel", "game", "threejs", "webgl"],
+  "author": "mwbreur",
+  "license": "MIT"
+}

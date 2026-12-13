@@ -43,3 +43,19 @@ Press `F1` to toggle debug info, or access `window.__game` for live inspection.
 ---
 
 Built by [mwbreur](https://github.com/mwbreur)
+
+## Testing
+
+Run the worker-failure recovery test suite:
+
+```bash
+npm test
+```
+
+Or directly:
+
+```bash
+node tests/worker-recovery.test.js
+```
+
+The tests verify that when Web Workers fail, pending chunks are re-queued and in-flight meshed chunks are marked for rebuild on the main thread. This ensures the game doesn't leave chunks permanently stuck after a worker crash.
