@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Single-file Minecraft-like voxel game with Three.js",
   "scripts": {
-    "test": "node tests/worker-recovery.test.js"
+    "test": "node tests/worker-recovery.test.js && node tests/save.test.js"
   },
   "keywords": ["voxel", "game", "threejs", "webgl"],
   "author": "mwbreur",

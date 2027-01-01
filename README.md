@@ -6,6 +6,12 @@ all in one HTML file, no build step and nothing to install.
 
 ## Play
 
+**Play online:** <https://mwbreur.github.io/blockcraft/> — the GitHub
+Pages build of this repo (if that link 404s, Pages has not been enabled
+yet; see issue #4 — use the download below, it is the same game).
+
+Or play from a download:
+
 1. Download `blockcraft.html` (or clone this repo).
 2. Open it in a modern desktop browser.
 3. Click **Play** to lock the mouse and start.
@@ -15,8 +21,14 @@ Good to know before you start:
 - **Internet required:** Three.js is loaded from a CDN
   (`unpkg.com/three@0.160.0`), so the game does not run fully offline yet.
 - **Desktop keyboard + mouse:** there are no touch controls.
-- **No save yet:** your world edits and inventory live in memory only —
-  reloading the page starts a fresh world.
+- **Your world autosaves:** edits, inventory, position, health and time
+  of day are saved to your browser's `localStorage` every 15 seconds (and
+  when you pause or close the tab), so reloading picks up where you left
+  off. A small "Saved ✓" indicator confirms each save. Saves are per
+  browser and per address — the downloaded file and the Pages version keep
+  separate worlds. To start over, use **New world / reset save** on the
+  start/pause screen. Opening the game with an explicit `?seed=` starts
+  that seed without touching your saved world.
 - A WebGL-capable browser is required; render distance (4–14 chunks) can
   be lowered on the start screen if the frame rate suffers.
 
@@ -59,7 +71,7 @@ Press `F1` to toggle debug info, or access `window.__game` for live inspection.
 
 ## Testing
 
-Run the worker-failure recovery test suite:
+Run the worker-failure recovery and save-format test suites:
 
 ```bash
 npm test
@@ -69,9 +81,10 @@ Or directly:
 
 ```bash
 node tests/worker-recovery.test.js
+node tests/save.test.js
 ```
 
-The tests verify that when Web Workers fail, pending chunks are re-queued and in-flight meshed chunks are marked for rebuild on the main thread. This ensures the game doesn't leave chunks permanently stuck after a worker crash.
+The worker tests verify that when Web Workers fail, pending chunks are re-queued and in-flight meshed chunks are marked for rebuild on the main thread, so the game doesn't leave chunks permanently stuck after a worker crash. The save tests extract the shipped save-format code from `blockcraft.html` and verify the serialise/restore round-trip plus corrupt/outdated-save fallback.
 
 ## Contributing
 
