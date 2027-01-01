@@ -59,3 +59,7 @@ node tests/worker-recovery.test.js
 ```
 
 The tests verify that when Web Workers fail, pending chunks are re-queued and in-flight meshed chunks are marked for rebuild on the main thread. This ensures the game doesn't leave chunks permanently stuck after a worker crash.
+
+## License
+
+[MIT](./LICENSE)
