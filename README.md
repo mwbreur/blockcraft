@@ -94,6 +94,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Built by [mwbreur](https://github.com/mwbreur)
 
+## Support
+
+BlockCraft is a hobby project and free to use. If you enjoy it and would like to chip in towards development time and hosting, you can [donate via PayPal](https://paypal.me/MichielBreur) — entirely optional, and much appreciated.
+
 ## License
 
 [MIT](./LICENSE)
