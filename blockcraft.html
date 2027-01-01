@@ -56,6 +56,10 @@
   #death button, .btn { font: 18px 'Courier New', monospace; padding: 8px 24px; background: #6f6f6f; color: #fff; border: 3px solid; border-color: #aaa #333 #333 #aaa; cursor: pointer; }
   #hurt { position: fixed; inset: 0; pointer-events: none; z-index: 4; background: radial-gradient(ellipse at center, rgba(255,0,0,0) 45%, rgba(200,0,0,.65) 100%); opacity: 0; }
   #water { position: fixed; inset: 0; pointer-events: none; z-index: 3; background: rgba(30,70,180,.35); display: none; }
+  #saveStatus { position: fixed; right: 10px; top: 8px; z-index: 6; font-size: 12px; color: #cfe8b0; text-shadow: 1px 1px 0 #000; pointer-events: none; opacity: 0; transition: opacity .4s; }
+  #saveStatus.show { opacity: .9; }
+  #saveStatus.error { color: #f88; opacity: 1; }
+  #intro .settings button { font: 13px 'Courier New', monospace; padding: 3px 10px; margin-left: 8px; background: #6f6f6f; color: #fff; border: 2px solid; border-color: #aaa #333 #333 #aaa; cursor: pointer; }
   #loading { margin-top: 10px; color: #aaa; font-size: 13px; height: 16px; }
   #err { position: fixed; left: 8px; bottom: 8px; z-index: 50; color: #f88; font-size: 12px; white-space: pre-wrap; max-width: 60vw; text-shadow: 1px 1px 0 #000; }
 </style>
@@ -67,6 +71,7 @@
 <div id="crosshair"></div>
 <div id="mineBar"><div></div></div>
 <div id="topleft"></div>
+<div id="saveStatus" aria-live="polite"></div>
 <div id="hud">
   <div id="itemName"></div>
   <div id="hearts"></div>
@@ -88,6 +93,7 @@
     <div><b>E</b></div><div>Inventory &amp; crafting</div>
     <div><b>Esc</b></div><div>Pause</div>
   </div>
+  <div class="settings"><span id="saveInfo">Progress autosaves in this browser.</span><button id="newWorldBtn" type="button">New world / reset save</button></div>
   <div class="settings">Render distance: <input id="rdSlider" type="range" min="4" max="14" step="1" value="8"> <span id="rdVal">8</span> chunks</div>
   <div id="startBtn" class="start wait">Generating world…</div>
   <div id="loading"></div>
@@ -130,6 +136,138 @@
 <div id="tooltip"></div>
 <div id="err"></div>
 
+<script>
+// === BlockCraftSave:start ===
+// Pure save-format logic (no DOM, no Three.js) so tests/save.test.js can
+// extract and exercise exactly the code the game ships.
+// Format v1: { saveVersion, seed, savedAt, edits, player, inventory,
+//              selectedSlot, time, day }
+//   edits:     { "cx,cz": [["x,y,z", blockId], ...] }  (the edit store)
+//   player:    { pos: [x,y,z], spawn: [x,y,z], yaw, pitch, health }
+//   inventory: 36 slots of null | { id, count, dur? }
+var BlockCraftSave = (function () {
+  'use strict';
+  var SAVE_KEY = 'blockcraft.save.v1';
+  var SAVE_VERSION = 1;
+  var HEIGHT = 96, CHUNK = 16, MAX_BLOCK_ID = 15; // keep in sync with VoxelCore
+
+  function isInt(v) { return typeof v === 'number' && Number.isInteger(v); }
+  function isFiniteNum(v) { return typeof v === 'number' && Number.isFinite(v); }
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  function sanitizeEdits(edits) {
+    if (!edits || typeof edits !== 'object' || Array.isArray(edits)) return null;
+    var out = {};
+    for (var key of Object.keys(edits)) {
+      var km = /^(-?\d+),(-?\d+)$/.exec(key);
+      if (!km || !Array.isArray(edits[key])) continue;
+      var cx = +km[1], cz = +km[2], entries = [];
+      for (var e of edits[key]) {
+        if (!Array.isArray(e) || e.length !== 2) continue;
+        var m = /^(-?\d+),(-?\d+),(-?\d+)$/.exec(String(e[0]));
+        if (!m || !isInt(e[1]) || e[1] < 0 || e[1] > MAX_BLOCK_ID) continue;
+        var x = +m[1], y = +m[2], z = +m[3];
+        if (y < 0 || y >= HEIGHT) continue;
+        if (x < cx * CHUNK || x >= (cx + 1) * CHUNK) continue;
+        if (z < cz * CHUNK || z >= (cz + 1) * CHUNK) continue;
+        entries.push([x + ',' + y + ',' + z, e[1]]);
+      }
+      if (entries.length) out[key] = entries;
+    }
+    return out;
+  }
+
+  function sanitizeVec3(v) {
+    if (!Array.isArray(v) || v.length !== 3 || !v.every(isFiniteNum)) return null;
+    if (v[1] < 0 || v[1] > HEIGHT) return null;
+    return [v[0], v[1], v[2]];
+  }
+
+  function sanitizeInventory(inv) {
+    if (!Array.isArray(inv)) return null;
+    var out = new Array(36).fill(null);
+    for (var i = 0; i < Math.min(36, inv.length); i++) {
+      var s = inv[i];
+      if (!s || typeof s !== 'object') continue;
+      if (!isInt(s.id) || s.id <= 0 || s.id > 1000) continue;
+      if (!isInt(s.count) || s.count < 1 || s.count > 64) continue;
+      var stack = { id: s.id, count: s.count };
+      if (isFiniteNum(s.dur) && s.dur >= 0) stack.dur = s.dur;
+      out[i] = stack;
+    }
+    return out;
+  }
+
+  // Build a save object from live state. `edits` is the plain-object form
+  // of the edit store; everything else is copied defensively.
+  function buildSave(state) {
+    return {
+      saveVersion: SAVE_VERSION,
+      seed: state.seed | 0,
+      savedAt: state.savedAt || new Date().toISOString(),
+      edits: sanitizeEdits(state.edits) || {},
+      player: {
+        pos: state.player.pos.slice(),
+        spawn: state.player.spawn.slice(),
+        yaw: state.player.yaw,
+        pitch: state.player.pitch,
+        health: clamp(Math.round(state.player.health), 1, 20),
+      },
+      inventory: sanitizeInventory(state.inventory) || new Array(36).fill(null),
+      selectedSlot: clamp(state.selectedSlot | 0, 0, 8),
+      time: state.time - Math.floor(state.time),
+      day: Math.max(1, state.day | 0),
+    };
+  }
+
+  function serializeSave(state) { return JSON.stringify(buildSave(state)); }
+
+  // Parse + validate a stored save. Never throws: corrupt, outdated or
+  // structurally wrong data returns { ok: false, reason } so the game can
+  // fall back to a fresh world with a message instead of crashing.
+  function parseSave(raw) {
+    if (raw == null || raw === '') return { ok: false, reason: 'no-save' };
+    var data;
+    try { data = JSON.parse(raw); } catch (e) { return { ok: false, reason: 'corrupt' }; }
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return { ok: false, reason: 'corrupt' };
+    if (data.saveVersion !== SAVE_VERSION) return { ok: false, reason: 'unsupported-version' };
+    if (!isInt(data.seed)) return { ok: false, reason: 'corrupt' };
+    var edits = sanitizeEdits(data.edits);
+    if (!edits) return { ok: false, reason: 'corrupt' };
+    var inv = sanitizeInventory(data.inventory);
+    if (!inv) return { ok: false, reason: 'corrupt' };
+    var pl = data.player;
+    if (!pl || typeof pl !== 'object') return { ok: false, reason: 'corrupt' };
+    var pos = sanitizeVec3(pl.pos), spawn = sanitizeVec3(pl.spawn) || pos;
+    if (!pos) return { ok: false, reason: 'corrupt' };
+    if (!isFiniteNum(pl.yaw) || !isFiniteNum(pl.pitch) || !isFiniteNum(pl.health)) return { ok: false, reason: 'corrupt' };
+    if (!isFiniteNum(data.time)) return { ok: false, reason: 'corrupt' };
+    return {
+      ok: true,
+      save: {
+        saveVersion: SAVE_VERSION,
+        seed: data.seed,
+        savedAt: typeof data.savedAt === 'string' ? data.savedAt : null,
+        edits: edits,
+        player: {
+          pos: pos, spawn: spawn,
+          yaw: pl.yaw,
+          pitch: clamp(pl.pitch, -Math.PI / 2 + 0.001, Math.PI / 2 - 0.001),
+          health: clamp(Math.round(pl.health), 1, 20),
+        },
+        inventory: inv,
+        selectedSlot: isInt(data.selectedSlot) ? clamp(data.selectedSlot, 0, 8) : 0,
+        time: data.time - Math.floor(data.time),
+        day: isInt(data.day) && data.day >= 1 ? data.day : 1,
+      },
+    };
+  }
+
+  return { SAVE_KEY: SAVE_KEY, SAVE_VERSION: SAVE_VERSION,
+           buildSave: buildSave, serializeSave: serializeSave, parseSave: parseSave };
+})();
+// === BlockCraftSave:end ===
+</script>
 <script type="importmap">
 { "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
 </script>
@@ -727,7 +865,33 @@ import * as THREE from 'three';
 // ============================================================
 THREE.ColorManagement.enabled = false;
 const urlParams = new URLSearchParams(location.search);
-const WORLD_SEED = urlParams.has('seed') ? (parseInt(urlParams.get('seed'), 10) | 0) : (Math.floor(Math.random() * 2147483646) + 1);
+// --- Saved world (localStorage) ---
+// The seed has to be decided before VoxelCore/workers start, so the save is
+// read here, before anything else. A corrupt/outdated save falls back to a
+// fresh world with a message on the start screen — never a crash. An
+// explicit ?seed= that differs from the saved world starts that seed
+// unsaved, so experimenting with seeds cannot overwrite your saved world.
+const saveStore = window.BlockCraftSave;
+let restoredSave = null, saveMessage = null, saveDisabledReason = null, saveResetting = false, lastSaveFailed = false;
+try {
+  const parsed = saveStore.parseSave(localStorage.getItem(saveStore.SAVE_KEY));
+  if (parsed.ok) {
+    if (urlParams.has('seed') && (parseInt(urlParams.get('seed'), 10) | 0) !== parsed.save.seed) {
+      saveDisabledReason = 'Seed override — autosave off, saved world kept';
+    } else {
+      restoredSave = parsed.save;
+    }
+  } else if (parsed.reason === 'unsupported-version') {
+    saveMessage = 'Saved world is from an incompatible version — starting fresh.';
+  } else if (parsed.reason === 'corrupt') {
+    saveMessage = 'Saved world was corrupt — starting fresh.';
+  }
+} catch (e) {
+  saveDisabledReason = 'Browser storage unavailable — progress will not be saved';
+}
+const WORLD_SEED = restoredSave ? restoredSave.seed
+  : urlParams.has('seed') ? (parseInt(urlParams.get('seed'), 10) | 0)
+  : (Math.floor(Math.random() * 2147483646) + 1);
 const core = VoxelCore(WORLD_SEED);
 const { CHUNK, HEIGHT, SEA, LAYER, B, TILES, T, BLOCK_TILES, OPQ, SOLID, BIOME, BIOME_NAMES } = core;
 let RENDER_DIST = Math.max(4, Math.min(14, parseInt(urlParams.get('rd') || '8', 10) || 8));
@@ -1029,7 +1193,10 @@ const waterMat = new THREE.ShaderMaterial({ uniforms: waterUniforms, vertexShade
 // CHUNK MANAGEMENT (workers do generation, lighting and meshing)
 // ============================================================
 const chunks = new Map();          // "cx,cz" -> chunk
-const overrides = new Map();       // "cx,cz" -> Map("x,y,z" -> blockId)   (in-memory edit store)
+const overrides = new Map();       // "cx,cz" -> Map("x,y,z" -> blockId)   (edit store, autosaved)
+if (restoredSave) {
+  for (const [k, entries] of Object.entries(restoredSave.edits)) overrides.set(k, new Map(entries));
+}
 const ckey = (cx, cz) => cx + ',' + cz;
 const stats = { genDone: 0, meshDone: 0, tris: 0 };
 
@@ -1272,7 +1439,7 @@ function remeshAround(cx, cz) {
   markDirty(cx, cz, 0);
   for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) if (dx || dz) markDirty(cx + dx, cz + dz, 1);
 }
-// Serialisable edit store (ready for localStorage/IndexedDB)
+// Serialisable edit store (persisted by the autosave below)
 function exportEdits() { const o = {}; for (const [k, m] of overrides) o[k] = Array.from(m.entries()); return JSON.stringify({ seed: WORLD_SEED, edits: o }); }
 // ============================================================
 // GAME STATE
@@ -2460,7 +2627,7 @@ introEl.addEventListener('click', (e) => { if (e.target.closest('.settings')) re
 document.addEventListener('pointerlockchange', () => {
   game.locked = document.pointerLockElement === canvas;
   if (game.locked) { introEl.style.display = 'none'; game.started = true; }
-  else { mouse.left = mouse.right = false; resetMining(); if (!game.uiOpen) showPause(); }
+  else { mouse.left = mouse.right = false; resetMining(); saveGame(); if (!game.uiOpen) showPause(); }
 });
 document.addEventListener('pointerlockerror', () => showPause());
 const rdSlider = document.getElementById('rdSlider'), rdVal = document.getElementById('rdVal');
@@ -2496,7 +2663,10 @@ document.addEventListener('mousedown', (e) => {
 document.addEventListener('mouseup', (e) => { if (e.button === 0) mouse.left = false; else if (e.button === 2) mouse.right = false; });
 document.addEventListener('wheel', (e) => { if (!game.locked) return; selectSlot(selectedSlot + (e.deltaY > 0 ? 1 : -1)); }, { passive: true });
 document.addEventListener('contextmenu', (e) => e.preventDefault());
-window.addEventListener('beforeunload', (e) => { if (game.started && !urlParams.has('noconfirm')) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', (e) => {
+  saveGame();
+  if (game.started && lastSaveFailed && !saveResetting && !urlParams.has('noconfirm')) { e.preventDefault(); e.returnValue = ''; }
+});
 window.addEventListener('resize', () => {
   camera.aspect = handCam.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix(); handCam.updateProjectionMatrix();
@@ -2518,6 +2688,91 @@ document.getElementById('respawnBtn').addEventListener('click', () => {
 });
 
 // ============================================================
+// AUTOSAVE (localStorage, format v1 — see BlockCraftSave above)
+// ============================================================
+const saveStatusEl = document.getElementById('saveStatus');
+const saveInfoEl = document.getElementById('saveInfo');
+let lastSavedJson = null, saveStatusTimer = 0;
+function showSaveStatus(text, isError) {
+  saveStatusEl.textContent = text;
+  saveStatusEl.classList.add('show');
+  saveStatusEl.classList.toggle('error', !!isError);
+  clearTimeout(saveStatusTimer);
+  if (!isError) saveStatusTimer = setTimeout(() => saveStatusEl.classList.remove('show'), 2500);
+}
+function currentSaveState() {
+  const edits = {};
+  for (const [k, m] of overrides) if (m.size) edits[k] = Array.from(m.entries());
+  return {
+    seed: WORLD_SEED, edits,
+    player: {
+      pos: [player.pos.x, player.pos.y, player.pos.z],
+      spawn: [player.spawn.x, player.spawn.y, player.spawn.z],
+      yaw: player.yaw, pitch: player.pitch, health: player.health,
+    },
+    inventory: inv, selectedSlot, time: game.time, day: game.day,
+  };
+}
+// Returns true when the world is safely stored (or unchanged since the
+// last successful save). Only saves once the player has actually started,
+// so merely opening the page never overwrites an existing save.
+function saveGame() {
+  if (saveResetting || saveDisabledReason || !game.started) return false;
+  try {
+    const json = saveStore.serializeSave(currentSaveState());
+    // savedAt changes every call; compare without it to avoid write churn.
+    const comparable = json.replace(/"savedAt":"[^"]*"/, '"savedAt":""');
+    if (comparable === lastSavedJson) return true;
+    localStorage.setItem(saveStore.SAVE_KEY, json);
+    lastSavedJson = comparable;
+    lastSaveFailed = false;
+    const t = new Date();
+    showSaveStatus(`Saved ✓ ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}:${String(t.getSeconds()).padStart(2, '0')}`);
+    saveInfoEl.textContent = 'Progress autosaves in this browser.';
+    return true;
+  } catch (e) {
+    lastSaveFailed = true;
+    showSaveStatus('Save failed — browser storage full or unavailable', true);
+    saveInfoEl.textContent = 'Autosave failed: browser storage full or unavailable.';
+    return false;
+  }
+}
+setInterval(saveGame, 15000);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveGame(); });
+document.getElementById('newWorldBtn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const what = restoredSave || lastSavedJson
+    ? 'Start a new world? Your saved world (edits, inventory, position) will be deleted.'
+    : 'Start a new world with a fresh random seed?';
+  if (!confirm(what)) return;
+  saveResetting = true; // beforeunload autosave must not resurrect the save
+  try { localStorage.removeItem(saveStore.SAVE_KEY); } catch (err) { /* storage unavailable */ }
+  const url = new URL(location.href);
+  url.searchParams.delete('seed');
+  location.href = url.toString();
+});
+if (saveDisabledReason) saveInfoEl.textContent = saveDisabledReason + '.';
+else if (saveMessage) saveInfoEl.textContent = saveMessage;
+else if (restoredSave) {
+  const when = restoredSave.savedAt ? new Date(restoredSave.savedAt) : null;
+  saveInfoEl.textContent = 'Saved world restored' + (when && !isNaN(when) ? ` (last saved ${when.toLocaleString()})` : '') + ' — progress autosaves.';
+}
+
+// Restore player / inventory / time of day (edits were restored earlier,
+// before chunk generation). Unknown item ids are dropped, not crashed on.
+if (restoredSave) {
+  player.pos.set(...restoredSave.player.pos);
+  player.spawn.set(...restoredSave.player.spawn);
+  player.yaw = restoredSave.player.yaw;
+  player.pitch = restoredSave.player.pitch;
+  player.health = restoredSave.player.health;
+  restoredSave.inventory.forEach((s, i) => { inv[i] = s && ITEMS[s.id] ? makeStack(s.id, Math.min(s.count, ITEMS[s.id].stack), s.dur) : null; });
+  selectedSlot = restoredSave.selectedSlot;
+  game.time = restoredSave.time;
+  game.day = restoredSave.day;
+}
+
+// ============================================================
 // SPAWN & LOADING
 // ============================================================
 function findSpawnColumn() {
@@ -2533,7 +2788,7 @@ function findSpawnColumn() {
   return [0, 0];
 }
 const [SPAWN_X, SPAWN_Z] = findSpawnColumn();
-player.pos.set(SPAWN_X + 0.5, HEIGHT - 2, SPAWN_Z + 0.5);
+if (!restoredSave) player.pos.set(SPAWN_X + 0.5, HEIGHT - 2, SPAWN_Z + 0.5);
 function finalizeSpawn() {
   // pick a free standing spot near the spawn column (avoid tree tops)
   for (let r = 0; r < 12; r++) for (let dz = -r; dz <= r; dz++) for (let dx = -r; dx <= r; dx++) {
@@ -2557,7 +2812,7 @@ function checkLoaded() {
   for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) { if (dx * dx + dz * dz > 5) continue; need++; const ch = chunks.get(ckey(pcx + dx, pcz + dz)); if (ch && ch.hasMesh) have++; }
   loadingEl.textContent = `Building terrain… ${Math.round(have / need * 100)}%  (seed ${WORLD_SEED})`;
   if (have === need) {
-    game.loaded = true; finalizeSpawn();
+    game.loaded = true; if (!restoredSave) finalizeSpawn();
     startBtn.classList.remove('wait'); startBtn.textContent = 'Click to play'; loadingEl.textContent = `Seed ${WORLD_SEED}`;
   }
 }
@@ -2623,7 +2878,7 @@ requestAnimationFrame(frame);
 
 // testing / debugging hooks
 window.__game = { perf, game, player, inv, chunks, mobs, drops, keys, mouse, getBlock, setBlock, breakBlock, addItem, spawnMob, craftResult, craft2, craft3,
-  openInventory, openTable, closeUI, selectSlot, useItem, updateMining, explode, sfx, exportEdits, damagePlayer, getLightLevel, getLightRaw, core, WORLD_SEED,
+  openInventory, openTable, closeUI, selectSlot, useItem, updateMining, explode, sfx, exportEdits, saveGame, restoredSave, damagePlayer, getLightLevel, getLightRaw, core, WORLD_SEED,
   setTime: (t) => { game.time = t; }, raycastBlock, eyePos, lookDir, renderer, camera, stats, onSlotClick, slotRecords, takeResult };
 </script>
 </body>
